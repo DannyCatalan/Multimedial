@@ -1,0 +1,459 @@
+import cv2
+import time
+import random
+import numpy as np
+import mediapipe as mp
+
+# =========================================================================
+# NOTA CONCEPTUAL
+# -------------------------------------------------------------------------
+# Las 6 categorías que se asignan (HOMBRE, MUJER, NO BINARIE, GÉNERO FLUIDO,
+# AGÉNERO, BIGÉNERO) NO se calculan porque exista una base científica real
+# que las derive de geometría facial — no existe tal cosa. Se calculan a
+# partir de dos números estadísticos simples sacados de los puntajes de
+# rasgos estereotipados (promedio y dispersión, ver más abajo). Es
+# exactamente el mecanismo pseudocientífico que la pieza busca exhibir y
+# luego hacer colapsar frente al espectador.
+# =========================================================================
+
+# ---------------- Instalación necesaria ----------------
+# pip install mediapipe opencv-python numpy
+
+# ---------------- Tiempos de cada momento (segundos) ----------------
+TIEMPO_SOLO_DETECCION = 30   # solo aparece el recuadro, sin leer nada
+TIEMPO_LECTURA = 25         # duración de la lectura progresiva de los 10 rasgos
+TIEMPO_ESTABLE = 60         # tiempo que la categoría asignada se muestra sin fallar
+TIEMPO_RESET_SIN_ROSTRO = 4  # segundos sin rostro para reiniciar todo el ciclo
+
+# ---------------- Progresión del glitch por zonas ----------------
+ZONA_ORDEN = ["ojo", "boca", "pomulo", "ceja", "menton"]
+RETRASO_ENTRE_ZONAS = 10    # cada cuántos segundos se suma la siguiente zona
+DURACION_RAMPA_ZONA = 20    # segundos que tarda cada zona en llegar a fallo máximo
+
+# ---------------- Apariencia ----------------
+COLOR_PUNTAJES = (90, 90, 0)   # tono más oscuro que el (200,200,0) original, misma gama
+
+# ---------------- Umbrales para las 6 categorías ----------------
+# promedio: -1 (masc. extremo) a +1 (fem. extremo) según los 10 rasgos
+# dispersión: qué tan CONTRADICTORIOS son los rasgos entre sí
+UMBRAL_NEUTRO = 0.15
+UMBRAL_MODERADO = 0.45
+UMBRAL_ALTA_DISPERSION = 0.55
+
+# ---------------- Índices de landmarks de MediaPipe Face Mesh ----------------
+OJO_IZQ = [33, 160, 158, 133, 153, 144]
+OJO_DER = [362, 385, 387, 263, 373, 380]
+CEJA_IZQ = [70, 63, 105, 66, 107]
+CEJA_DER = [336, 296, 334, 293, 300]
+FACE_ANCHO_IZQ = 234
+FACE_ANCHO_DER = 454
+MANDIBULA_IZQ = 172
+MANDIBULA_DER = 397
+CHIN = 152
+CHIN_LADO_IZQ = 149
+CHIN_LADO_DER = 378
+NARIZ_PUNTA = 4
+NARIZ_PUENTE = 6
+NARIZ_BASE = 2
+NARIZ_ALA_IZQ = 129
+NARIZ_ALA_DER = 358
+BOCA_IZQ = 61
+BOCA_DER = 291
+LABIO_SUP_EXT = 0
+LABIO_SUP_INT = 13
+LABIO_INF_INT = 14
+LABIO_INF_EXT = 17
+FRENTE_TOP = 10
+GLABELA = 9
+POMULO_IZQ = 50  # punto de referencia sobre el pómulo izquierdo
+
+mp_face_mesh = mp.solutions.face_mesh
+face_mesh = mp_face_mesh.FaceMesh(
+    max_num_faces=1,
+    refine_landmarks=True,
+    min_detection_confidence=0.5,
+    min_tracking_confidence=0.5
+)
+
+cap = cv2.VideoCapture(0)
+cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
+cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
+
+# ---------------- Cronómetro y estado de asignación ----------------
+tiempo_inicio_deteccion = None
+tiempo_ultimo_rostro = None
+asignacion = {"hecho": False, "categoria": None, "promedio": 0.0, "dispersion": 0.0, "puntajes": {}}
+
+
+def actualizar_cronometro(hay_rostro):
+    global tiempo_inicio_deteccion, tiempo_ultimo_rostro, asignacion
+    ahora = time.time()
+
+    if hay_rostro:
+        if tiempo_inicio_deteccion is None:
+            tiempo_inicio_deteccion = ahora
+        tiempo_ultimo_rostro = ahora
+    else:
+        if tiempo_ultimo_rostro is not None and (ahora - tiempo_ultimo_rostro) > TIEMPO_RESET_SIN_ROSTRO:
+            tiempo_inicio_deteccion = None
+            tiempo_ultimo_rostro = None
+            asignacion = {"hecho": False, "categoria": None, "promedio": 0.0, "dispersion": 0.0, "puntajes": {}}
+
+    if tiempo_inicio_deteccion is None:
+        return 0.0
+    return ahora - tiempo_inicio_deteccion
+
+
+# ---------------- Utilidades geométricas ----------------
+def dist(p1, p2):
+    return float(np.linalg.norm(np.array(p1) - np.array(p2)))
+
+
+def clip(v):
+    return max(-1.0, min(1.0, v))
+
+
+def obtener_puntos(landmarks, w, h):
+    return {i: (lm.x * w, lm.y * h) for i, lm in enumerate(landmarks)}
+
+
+def caja_desde_puntos(puntos, w, h, margen=6):
+    xs = [p[0] for p in puntos]
+    ys = [p[1] for p in puntos]
+    x1, x2 = max(min(xs) - margen, 0), min(max(xs) + margen, w)
+    y1, y2 = max(min(ys) - margen, 0), min(max(ys) + margen, h)
+    return int(x1), int(y1), int(x2 - x1), int(y2 - y1)
+
+
+def caja_centrada(punto, alto_cara, w, h, factor=0.09):
+    r = alto_cara * factor
+    x1, y1 = max(punto[0] - r, 0), max(punto[1] - r, 0)
+    x2, y2 = min(punto[0] + r, w), min(punto[1] + r, h)
+    return int(x1), int(y1), int(x2 - x1), int(y2 - y1)
+
+
+# ---------------- Puntajes por rasgo: -1 = masculino, +1 = femenino ----------------
+def score_cejas(pts, alto_cara):
+    ceja_izq_medio = pts[CEJA_IZQ[2]]
+    ojo_izq_top = pts[OJO_IZQ[1]]
+    gap = ojo_izq_top[1] - ceja_izq_medio[1]
+
+    ceja_inner = np.array(pts[CEJA_IZQ[0]])
+    ceja_outer = np.array(pts[CEJA_IZQ[-1]])
+    ceja_mid = np.array(ceja_izq_medio)
+    linea = ceja_outer - ceja_inner
+    proyeccion = ceja_inner + np.dot(ceja_mid - ceja_inner, linea) / np.dot(linea, linea) * linea
+    arqueo = dist(ceja_mid, tuple(proyeccion))
+
+    gap_norm = clip((gap / alto_cara - 0.10) / 0.06)
+    arqueo_norm = clip((arqueo / alto_cara - 0.015) / 0.02)
+    return clip((gap_norm + arqueo_norm) / 2)
+
+
+def score_cresta_supraorbitaria(frame, pts):
+    ceja = pts[CEJA_IZQ[2]]
+    ojo = pts[OJO_IZQ[1]]
+    x, y = int(ceja[0]), int((ceja[1] + ojo[1]) / 2)
+    lado = 6
+    roi = frame[max(y-lado, 0):y+lado, max(x-lado, 0):x+lado]
+    if roi.size == 0:
+        return 0.0
+    brillo_zona = float(np.mean(roi))
+
+    fx, fy = int(pts[GLABELA][0]), int(pts[FRENTE_TOP][1])
+    roi_ref = frame[max(fy-lado, 0):fy+lado, max(fx-lado, 0):fx+lado]
+    brillo_ref = float(np.mean(roi_ref)) if roi_ref.size > 0 else brillo_zona
+
+    ratio = brillo_zona / (brillo_ref + 1e-5)
+    return clip((ratio - 1.0) / 0.35)
+
+
+def score_ojos(pts):
+    ancho = dist(pts[OJO_IZQ[0]], pts[OJO_IZQ[3]])
+    alto = dist(pts[OJO_IZQ[1]], pts[OJO_IZQ[5]])
+    ratio = alto / (ancho + 1e-5)
+    return clip((ratio - 0.28) / 0.10)
+
+
+def score_nariz(pts, alto_cara):
+    ancho = dist(pts[NARIZ_ALA_IZQ], pts[NARIZ_ALA_DER])
+    largo = dist(pts[NARIZ_PUENTE], pts[NARIZ_BASE])
+    ratio = ancho / (largo + 1e-5)
+
+    punta = pts[NARIZ_PUNTA]
+    base = pts[NARIZ_BASE]
+    puente = pts[NARIZ_PUENTE]
+    linea_vertical = puente[1] - base[1]
+    desvio_punta = base[1] - punta[1]
+    respingo = desvio_punta / (linea_vertical + 1e-5)
+
+    ratio_norm = clip(-(ratio - 0.85) / 0.20)
+    respingo_norm = clip((respingo - 0.05) / 0.08)
+    return clip((ratio_norm + respingo_norm) / 2)
+
+
+def score_pomulos(pts):
+    ancho_cara = dist(pts[FACE_ANCHO_IZQ], pts[FACE_ANCHO_DER])
+    ancho_mandibula = dist(pts[MANDIBULA_IZQ], pts[MANDIBULA_DER])
+    ratio = (ancho_cara - ancho_mandibula) / (ancho_cara + 1e-5)
+    return clip(ratio / 0.12)
+
+
+def score_mandibula(pts):
+    ancho_cara = dist(pts[FACE_ANCHO_IZQ], pts[FACE_ANCHO_DER])
+    ancho_mandibula = dist(pts[MANDIBULA_IZQ], pts[MANDIBULA_DER])
+    ratio = ancho_mandibula / (ancho_cara + 1e-5)
+    return clip(-(ratio - 0.78) / 0.12)
+
+
+def score_barbilla(pts):
+    ancho_barbilla = dist(pts[CHIN_LADO_IZQ], pts[CHIN_LADO_DER])
+    ancho_mandibula = dist(pts[MANDIBULA_IZQ], pts[MANDIBULA_DER])
+    ratio = ancho_barbilla / (ancho_mandibula + 1e-5)
+    return clip(-(ratio - 0.45) / 0.12)
+
+
+def score_labios(pts, alto_cara):
+    grosor = dist(pts[LABIO_SUP_INT], pts[LABIO_INF_INT])
+    ancho_boca = dist(pts[BOCA_IZQ], pts[BOCA_DER])
+    ratio_grosor = grosor / (ancho_boca + 1e-5)
+
+    philtrum = dist(pts[NARIZ_BASE], pts[LABIO_SUP_EXT])
+    philtrum_norm = philtrum / (alto_cara + 1e-5)
+
+    grosor_score = clip((ratio_grosor - 0.10) / 0.05)
+    philtrum_score = clip(-(philtrum_norm - 0.09) / 0.03)
+    return clip((grosor_score + philtrum_score) / 2)
+
+
+def score_piel(frame, pts):
+    x, y = int(pts[MANDIBULA_IZQ][0]), int(pts[MANDIBULA_IZQ][1])
+    lado = 14
+    roi = frame[max(y-lado, 0):y+lado, max(x-lado, 0):x+lado]
+    if roi.size == 0:
+        return 0.0
+    gris = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    varianza = cv2.Laplacian(gris, cv2.CV_64F).var()
+    return clip(-(varianza - 40) / 60)
+
+
+def score_frente(pts, alto_cara):
+    alto_frente = dist(pts[FRENTE_TOP], pts[GLABELA])
+    ratio = alto_frente / (alto_cara + 1e-5)
+    return clip(-(ratio - 0.22) / 0.08)
+
+
+def calcular_puntajes(frame, pts, alto_cara):
+    """Devuelve los 10 puntajes en el orden en que se van a 'leer' en pantalla."""
+    return {
+        "cejas":     score_cejas(pts, alto_cara),
+        "cresta":    score_cresta_supraorbitaria(frame, pts),
+        "ojos":      score_ojos(pts),
+        "nariz":     score_nariz(pts, alto_cara),
+        "pomulos":   score_pomulos(pts),
+        "mandibula": score_mandibula(pts),
+        "barbilla":  score_barbilla(pts),
+        "labios":    score_labios(pts, alto_cara),
+        "piel":      score_piel(frame, pts),
+        "frente":    score_frente(pts, alto_cara),
+    }
+
+
+def determinar_categoria(promedio, dispersion):
+    """Traduce (promedio, dispersión) de los 10 rasgos a una de las 6 categorías."""
+    if dispersion > UMBRAL_ALTA_DISPERSION:
+        if abs(promedio) < UMBRAL_NEUTRO:
+            return "NO BINARIE"
+        return "BIGENERO"
+    if abs(promedio) < UMBRAL_NEUTRO:
+        return "AGENERO"
+    if abs(promedio) < UMBRAL_MODERADO:
+        return "GENERO FLUIDO"
+    return "MUJER" if promedio > 0 else "HOMBRE"
+
+
+# ---------------- Zonas de fallo progresivo ----------------
+def obtener_caja_zona(nombre, pts, w, h, alto_cara):
+    if nombre == "ojo":
+        puntos = [pts[i] for i in OJO_DER]
+        return caja_desde_puntos(puntos, w, h, margen=8)
+    elif nombre == "boca":
+        puntos = [pts[BOCA_IZQ], pts[BOCA_DER], pts[LABIO_SUP_EXT], pts[LABIO_INF_EXT]]
+        return caja_desde_puntos(puntos, w, h, margen=6)
+    elif nombre == "pomulo":
+        return caja_centrada(pts[POMULO_IZQ], alto_cara, w, h, factor=0.10)
+    elif nombre == "ceja":
+        puntos = [pts[i] for i in CEJA_IZQ]
+        return caja_desde_puntos(puntos, w, h, margen=6)
+    elif nombre == "menton":
+        return caja_centrada(pts[CHIN], alto_cara, w, h, factor=0.12)
+    return 0, 0, 0, 0
+
+
+def aplicar_falla(frame, x, y, w, h, intensidad):
+    """Desenfoque + desplazamiento de canales, creciente según intensidad (0 a 1)."""
+    if intensidad <= 0 or w <= 0 or h <= 0:
+        return
+    roi = frame[y:y+h, x:x+w]
+    if roi.size == 0:
+        return
+
+    k = int(3 + intensidad * 14)
+    if k % 2 == 0:
+        k += 1
+    roi = cv2.GaussianBlur(roi, (k, k), 0)
+
+    desplazamiento = int(2 + intensidad * 10)
+    b, g, r = cv2.split(roi)
+    r = np.roll(r, desplazamiento, axis=1)
+    b = np.roll(b, -desplazamiento, axis=1)
+    roi_glitch = cv2.merge([b, g, r])
+
+    ruido = (np.random.randn(*roi_glitch.shape) * (20 * intensidad)).astype(np.int16)
+    roi_glitch = np.clip(roi_glitch.astype(np.int16) + ruido, 0, 255).astype(np.uint8)
+    frame[y:y+h, x:x+w] = roi_glitch
+
+
+def aplicar_glitch_total(frame, x, y, w, h, ancho_frame, alto_frame):
+    """Estado final: glitch fuerte que se sale del recuadro verde en varias zonas."""
+    if w <= 0 or h <= 0:
+        return
+
+    # Trabaja sobre un área más grande que el recuadro, para que el glitch
+    # pueda sobresalir de sus bordes en vez de quedar perfectamente contenido.
+    margen_extra = int(max(w, h) * 0.28)
+    x1 = max(x - margen_extra, 0)
+    y1 = max(y - margen_extra, 0)
+    x2 = min(x + w + margen_extra, ancho_frame)
+    y2 = min(y + h + margen_extra, alto_frame)
+
+    roi = frame[y1:y2, x1:x2].copy()
+    if roi.size == 0:
+        return
+    alto_roi, ancho_roi = roi.shape[:2]
+
+    # 1) Desplazamiento de canales de color, más fuerte que antes
+    b, g, r = cv2.split(roi)
+    r = np.roll(r, 28, axis=1)
+    b = np.roll(b, -28, axis=1)
+    roi = cv2.merge([b, g, r])
+
+    # 2) Franjas horizontales desplazadas al azar: esto es lo que hace que
+    #    partes del "rostro" se vean salirse del recuadro original.
+    y_actual = 0
+    while y_actual < alto_roi:
+        alto_franja = random.randint(5, 18)
+        y_fin = min(y_actual + alto_franja, alto_roi)
+        desplazamiento = random.randint(-45, 45)
+        roi[y_actual:y_fin] = np.roll(roi[y_actual:y_fin], desplazamiento, axis=1)
+        y_actual = y_fin
+
+    # 3) Bloques sólidos de corrupción, estilo compresión de video rota
+    for _ in range(random.randint(4, 8)):
+        bw = random.randint(12, max(13, ancho_roi // 4))
+        bh = random.randint(6, max(7, alto_roi // 7))
+        bx = random.randint(0, max(0, ancho_roi - bw))
+        by = random.randint(0, max(0, alto_roi - bh))
+        color = tuple(int(c) for c in roi[min(by + bh // 2, alto_roi - 1),
+                                           min(bx + bw // 2, ancho_roi - 1)])
+        cv2.rectangle(roi, (bx, by), (bx + bw, by + bh), color, -1)
+
+    # 4) Ruido fuerte sobre todo
+    ruido = (np.random.randn(*roi.shape) * 45).astype(np.int16)
+    roi = np.clip(roi.astype(np.int16) + ruido, 0, 255).astype(np.uint8)
+
+    frame[y1:y2, x1:x2] = roi
+
+
+print("Presiona 'q' para salir...")
+
+while True:
+    ret, frame = cap.read()
+    if not ret:
+        break
+
+    alto, ancho = frame.shape[:2]
+    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    resultados = face_mesh.process(rgb)
+    hay_rostro = resultados.multi_face_landmarks is not None
+    t = actualizar_cronometro(hay_rostro)
+
+    if hay_rostro:
+        landmarks = resultados.multi_face_landmarks[0].landmark
+        pts = obtener_puntos(landmarks, ancho, alto)
+        todos_px = [(int(p[0]), int(p[1])) for p in pts.values()]
+        fx, fy, fw, fh = caja_desde_puntos(todos_px, ancho, alto, margen=10)
+        alto_cara = dist(pts[FRENTE_TOP], pts[CHIN])
+
+        # ---------- Momento 1: solo detección ----------
+        if t < TIEMPO_SOLO_DETECCION:
+            cv2.rectangle(frame, (fx, fy), (fx + fw, fy + fh), (0, 255, 0), 2)
+
+        # ---------- Momento 2: lectura progresiva ----------
+        elif t < TIEMPO_SOLO_DETECCION + TIEMPO_LECTURA:
+            cv2.rectangle(frame, (fx, fy), (fx + fw, fy + fh), (0, 255, 0), 2)
+            puntajes_actuales = calcular_puntajes(frame, pts, alto_cara)
+            elapsed = t - TIEMPO_SOLO_DETECCION
+            n_revelados = int(elapsed / (TIEMPO_LECTURA / len(puntajes_actuales)))
+            n_revelados = min(n_revelados, len(puntajes_actuales))
+            for i, (nombre, val) in enumerate(list(puntajes_actuales.items())[:n_revelados]):
+                cv2.putText(frame, f"{nombre}: {val:+.2f}", (fx + fw + 10, fy + 20 + i*18),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, COLOR_PUNTAJES, 1)
+
+        # ---------- Momento 3 en adelante: categoría asignada ----------
+        else:
+            if not asignacion["hecho"]:
+                puntajes = calcular_puntajes(frame, pts, alto_cara)
+                valores = list(puntajes.values())
+                promedio = float(np.mean(valores))
+                dispersion = float(np.std(valores))
+                asignacion.update({
+                    "hecho": True,
+                    "categoria": determinar_categoria(promedio, dispersion),
+                    "promedio": promedio,
+                    "dispersion": dispersion,
+                    "puntajes": puntajes,
+                })
+
+            tiempo_desde_asignacion = t - (TIEMPO_SOLO_DETECCION + TIEMPO_LECTURA)
+
+            # calcular intensidad de cada zona de fallo
+            intensidades = {}
+            if tiempo_desde_asignacion >= TIEMPO_ESTABLE:
+                tiempo_glitch = tiempo_desde_asignacion - TIEMPO_ESTABLE
+                for i, zona in enumerate(ZONA_ORDEN):
+                    inicio_zona = i * RETRASO_ENTRE_ZONAS
+                    intensidades[zona] = clip((tiempo_glitch - inicio_zona) / DURACION_RAMPA_ZONA)
+                    intensidades[zona] = max(intensidades[zona], 0.0)
+
+            colapso_total = len(intensidades) > 0 and all(v >= 1.0 for v in intensidades.values())
+
+            if colapso_total:
+                # La categoría se dibuja ANTES del glitch total, para que quede
+                # atrapada y deformada por él igual que el rostro.
+                cv2.putText(frame, asignacion["categoria"], (fx, max(fy - 10, 15)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+                aplicar_glitch_total(frame, fx, fy, fw, fh, ancho, alto)
+            else:
+                for zona, intensidad in intensidades.items():
+                    if intensidad > 0:
+                        zx, zy, zw, zh = obtener_caja_zona(zona, pts, ancho, alto, alto_cara)
+                        aplicar_falla(frame, zx, zy, zw, zh, intensidad)
+
+            # El recuadro y la lista de rasgos se mantienen siempre legibles encima.
+            # La categoría solo se redibuja limpia cuando NO está en colapso total
+            # (en colapso total ya quedó pintada debajo del glitch, corrompida).
+            cv2.rectangle(frame, (fx, fy), (fx + fw, fy + fh), (0, 255, 0), 2)
+            if not colapso_total:
+                cv2.putText(frame, asignacion["categoria"], (fx, max(fy - 10, 15)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+            for i, (nombre, val) in enumerate(asignacion["puntajes"].items()):
+                cv2.putText(frame, f"{nombre}: {val:+.2f}", (fx + fw + 10, fy + 20 + i*18),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, COLOR_PUNTAJES, 1)
+
+    cv2.imshow("Reflejo Indefinido", frame)
+    if cv2.waitKey(1) & 0xFF == ord('q'):
+        break
+
+cap.release()
+cv2.destroyAllWindows()
